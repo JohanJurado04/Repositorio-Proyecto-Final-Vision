@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Control del Rover</title>
+<style>
+:root{--fondo:#15110f;--panel:#221b18;--linea:#3d302a;--texto:#f1e7e0;--suave:#b5a298;--acento:#e07a3f}
+*{box-sizing:border-box}body{margin:0;background:var(--fondo);color:var(--texto);font:15px system-ui,sans-serif;padding:16px}
+h1{font-size:20px;margin:0 0 12px}h2{font-size:15px;margin:0 0 10px;color:var(--suave)}
+main{display:grid;grid-template-columns:1.2fr 1fr;gap:14px;max-width:1200px;margin:auto}
+@media(max-width:850px){main{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--linea);border-radius:10px;padding:14px;margin-bottom:14px}
+button,select,input{font:inherit;color:var(--texto);background:#31261f;border:1px solid var(--linea);border-radius:6px;padding:7px 12px}
+button{cursor:pointer}button:disabled{opacity:.4;cursor:default}.pri{background:var(--acento);color:#1a0f08;font-weight:600}
+#alto{background:#c0362c;font-weight:700}.fila{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+img{width:100%;border-radius:6px;display:none;margin-top:8px}canvas{width:100%;max-width:440px;display:block;margin:auto}
+#orden{font-size:24px;font-weight:700;text-align:center;color:var(--acento)}ol{margin:6px 0;padding-left:22px}li.on{color:var(--acento);font-weight:700}
+#msg{color:#ffb4a8;min-height:1.2em}.suave{color:var(--suave)}
+</style></head><body>
+<main>
+<div>
+<h1>Control del Rover</h1>
+<section><h2>Modo continuo</h2>
+ <div class="fila">Fuente <select id="fuente"><option value="generador">Generador de imágenes (IA)</option><option value="carpeta">Carpeta de mi PC</option></select>
+  <label>Imágenes por lote <input type="number" id="cantidad" value="20" min="1" max="50" style="width:75px"></label></div>
+ <div class="fila"><input id="carpeta" placeholder="Ruta de la carpeta con imágenes" style="flex:1;display:none">
+  <label><input type="checkbox" id="repetir" checked> Repetir lotes hasta detener</label></div>
+ <div class="fila"><button class="pri" id="iniciar">▶ Encender modo continuo</button><button id="apagar">■ Apagar</button></div>
+ <div id="mision" role="status" class="suave">Apagado.</div><div id="resumen" class="suave"></div></section>
+<section><h2>1. Imágenes del terreno</h2>
+ <div class="fila"><input type="file" id="archivos" accept="image/*" multiple></div>
+ <div class="fila">Horizonte <select id="horizonte"><option value="auto">Automático</option><option>0.15</option><option>0.25</option><option>0.35</option><option>0.45</option></select>
+  <label><input type="checkbox" id="auto"> Modo autónomo (analiza y ejecuta en secuencia)</label></div>
+ <div class="fila"><button class="pri" id="analizar">Analizar</button><button id="ejecutar" disabled>Ejecutar ruta</button>
+  <button id="siguiente">Siguiente imagen</button><button id="alto">DETENER (Esc)</button></div>
+ <div id="msg" role="status"></div><div id="info" class="suave">Elige una o varias imágenes.</div>
+ <img id="imgTray" alt="Trayectoria propuesta"><img id="imgClases" alt="Clasificación por celdas">
+</section></div>
+<div>
+<section><h2>2. Rover (vista superior)</h2><div id="orden">ALTO</div>
+ <canvas id="rover" width="440" height="440"></canvas>
+ <div class="fila" style="justify-content:center"><span id="vel" class="suave"></span></div>
+ <ol id="pasos"></ol></section>
+<section><h2>3. ESP32</h2>
+ <div class="fila"><select id="modo"><option value="simulado">Simulado (sin placa)</option><option value="serial">USB (serial)</option><option value="wifi">WiFi (IP)</option></select>
+  <input id="destino" list="puertos" placeholder="COM3 o 192.168.1.50"><datalist id="puertos"></datalist><button id="conectar">Conectar</button></div>
+ <div id="esp" class="suave"></div></section>
+<section><h2>4. Prueba manual (1,5 s)</h2><div class="fila">
+ <button data-o="GIRAR_IZQUIERDA">↺ Izquierda</button><button data-o="ADELANTE">↑ Adelante</button><button data-o="ATRAS">↓ Atrás</button><button data-o="GIRAR_DERECHA">↻ Derecha</button></div></section>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);
+let vistoRes=null,cola=[],idx=0,actual=null,est={izq:0,der:0,activo:false,paso:-1},ocupado=false,corriendo=false,ciclo=0;
+async function api(ruta,cuerpo){
+  const o=cuerpo===undefined?{}:{method:'POST',headers:{'X-Rover':'1'},body:cuerpo};
+  if(cuerpo!==undefined&&!(cuerpo instanceof FormData)){o.headers['Content-Type']='application/json';o.body=JSON.stringify(cuerpo)}
+  const r=await fetch(ruta,o),j=await r.json();if(!r.ok)throw Error(j.error||'Error');return j}
+const error=e=>$('msg').textContent=e.message;
+
+$('archivos').onchange=()=>{detener();cola=[...$('archivos').files];idx=0;actual=null;$('ejecutar').disabled=true;
+  $('info').textContent=cola.length+' imagen(es) cargada(s).';};
+async function analizar(){
+  if(ocupado)return;if(!cola.length){$('msg').textContent='Primero elige una imagen.';return}
+  ocupado=true;const mio=++ciclo;corriendo=false;$('msg').textContent='';$('ejecutar').disabled=true;actual=null;
+  $('info').textContent='Analizando '+cola[idx].name+'…';
+  try{const f=new FormData();f.append('imagen',cola[idx]);f.append('horizonte',$('horizonte').value);
+    const r=await api('/api/analizar',f);if(mio!==ciclo)return;actual=r;
+    $('info').textContent=`${idx+1}/${cola.length} ${cola[idx].name} → ${r.accion.replaceAll('_',' ')}. ${r.alerta||''}`;
+    pintar(r);
+    $('ejecutar').disabled=!r.pasos.length;
+    if($('auto').checked){if(r.pasos.length)await ejecutar();else $('info').textContent+=' Modo autónomo en pausa: el rover se detuvo.'}
+  }catch(e){error(e)}finally{ocupado=false}}
+async function ejecutar(){if(!actual)return;try{await api('/api/ejecutar',{id:actual.id});ciclo++;corriendo=true;est.activo=true}catch(e){error(e)}}
+function detener(){ciclo++;corriendo=false;$('auto').checked=false;api('/api/detener',{}).catch(error)}
+function pintar(r){
+  for(const [id,k] of [['imgTray','trayectoria'],['imgClases','clases']]){$(id).src=r.imagenes[k];$(id).style.display='block'}
+  $('pasos').replaceChildren(...r.pasos.map(p=>{const li=document.createElement('li');li.textContent=`${p.orden.replaceAll('_',' ')} · ${(p.ms/1000).toFixed(1)} s`;return li}))}
+$('fuente').onchange=()=>$('carpeta').style.display=$('fuente').value==='carpeta'?'block':'none';
+$('iniciar').onclick=async()=>{ciclo++;corriendo=false;$('auto').checked=false;actual=null;$('ejecutar').disabled=true;$('msg').textContent='';
+  try{await api('/api/continuo',{fuente:$('fuente').value,n:+$('cantidad').value,carpeta:$('carpeta').value,repetir:$('repetir').checked})}catch(e){error(e)}};
+$('apagar').onclick=detener;
+async function verMision(m){
+  $('mision').textContent=m.fase==='apagado'&&!m.mensaje?'Apagado.':(m.lote?`Lote ${m.lote} · `:'')+m.mensaje;
+  $('resumen').textContent=Object.entries(m.resumen).map(([k,v])=>`${k.replaceAll('_',' ')}: ${v}`).join(' · ');
+  $('iniciar').disabled=m.activa;
+  // la primera lectura solo registra el contador, para no repintar resultados viejos
+  if(vistoRes===null){vistoRes=m.activa?0:m.resultado_id}
+  if(m.resultado_id!==vistoRes){const r=await api('/api/resultado');vistoRes=m.resultado_id;pintar(r);
+    $('info').textContent=`${r.posicion} ${r.nombre} → ${r.accion.replaceAll('_',' ')}. ${r.alerta||''}`}}
+function siguiente(){if(ocupado||idx+1>=cola.length){if(!ocupado)$('msg').textContent='No hay más imágenes.';return false}idx++;analizar();return true}
+$('analizar').onclick=analizar;$('ejecutar').onclick=ejecutar;$('siguiente').onclick=siguiente;$('alto').onclick=detener;
+addEventListener('keydown',e=>{if(e.key==='Escape')detener()});
+document.querySelectorAll('[data-o]').forEach(b=>b.onclick=()=>{corriendo=false;$('auto').checked=false;$('pasos').replaceChildren();actual=null;$('ejecutar').disabled=true;api('/api/manual',{orden:b.dataset.o}).catch(error)});
+$('conectar').onclick=()=>{$('msg').textContent='';api('/api/conectar',{modo:$('modo').value,destino:$('destino').value}).catch(error)};
+api('/api/puertos').then(p=>$('puertos').replaceChildren(...p.map(x=>new Option(x,x)))).catch(()=>{});
+
+async function sondear(){
+  try{const mio=ciclo,j=await api('/api/estado');
+    if(mio===ciclo){est=j.rover;$('orden').textContent=est.orden.replaceAll('_',' ');
+      $('vel').textContent=`Izquierda ${est.izq} %  ·  Derecha ${est.der} %`;
+      [...$('pasos').children].forEach((li,i)=>li.className=i===est.paso?'on':'');
+      if(corriendo&&!est.activo){corriendo=false;if($('auto').checked&&!siguiente())$('auto').checked=false}}
+    await verMision(j.mision);
+    const e=j.esp32;$('esp').textContent=e.modo==='simulado'?'Modo simulado: no se envía nada a una placa.':(e.responde?'✅ La ESP32 responde ('+e.destino+')':'⚠️ Sin respuesta de la ESP32. '+e.error);
+    if(!j.modelo)$('msg').textContent='Falta modelos/modelo_terreno.joblib (ver LEEME.md).';
+  }catch(e){est={izq:0,der:0,paso:-1};$('orden').textContent='SIN CONEXIÓN'}
+  setTimeout(sondear,100)}
+sondear();
+
+// ---- Dibujo del rover visto desde arriba (6 ruedas) ----
+const g=$('rover').getContext('2d');let fase={i:0,d:0},suelo={x:0,y:0,a:0},antes=performance.now();
+function rueda(x,y,v,f,ang){g.save();g.translate(x,y);g.rotate(ang);
+  g.fillStyle='#0c0a09';g.beginPath();g.roundRect(-23,-37,46,74,10);g.fill();g.save();g.clip();
+  g.strokeStyle=v>0?'#5fd37a':v<0?'#ffb02e':'#6b5b53';g.lineWidth=5;
+  for(let k=-5;k<6;k++){const yy=k*16+((f%16)+16)%16;g.beginPath();g.moveTo(-23,yy+6);g.lineTo(0,yy);g.lineTo(23,yy+6);g.stroke()}
+  g.restore();g.restore()}
+function dibujar(t){const dt=Math.min((t-antes)/1000,.05);antes=t;
+  const vi=est.izq||0,vd=est.der||0,v=(vi+vd)/2,w=(vi-vd)/2,giro=vi*vd<0;
+  fase.i-=vi*dt*1.2;fase.d-=vd*dt*1.2;
+  // el terreno se mueve en sentido contrario al rover
+  suelo.a-=w*dt*.025;const c=Math.cos(w*dt*.025),s=Math.sin(w*dt*.025),px=suelo.x,py=suelo.y+v*dt;suelo.x=px*c+py*s;suelo.y=-px*s+py*c;
+  g.fillStyle='#8a4a2c';g.fillRect(0,0,440,440);g.save();g.translate(220,220);g.rotate(suelo.a);
+  // posición del terreno expresada en sus propios ejes
+  const ca=Math.cos(-suelo.a),sa=Math.sin(-suelo.a),ox=(suelo.x*ca-suelo.y*sa)%55,oy=(suelo.x*sa+suelo.y*ca)%55;
+  g.fillStyle='#a65f3b';for(let x=-7;x<8;x++)for(let y=-7;y<8;y++){g.beginPath();g.arc(x*55+ox,y*55+oy,3,0,7);g.fill()}g.restore();
+  // brazos y chasis
+  g.strokeStyle='#9d948e';g.lineWidth=9;for(const y of[110,220,330]){g.beginPath();g.moveTo(105,y);g.lineTo(335,y);g.stroke()}
+  g.fillStyle='#d8d2cc';g.beginPath();g.roundRect(145,110,150,220,14);g.fill();
+  g.fillStyle='#2d4f73';g.fillRect(162,190,116,110);g.fillStyle='#e07a3f';g.beginPath();g.moveTo(220,122);g.lineTo(242,160);g.lineTo(198,160);g.fill();
+  // en giro sobre el eje, las ruedas de las esquinas se orientan en tangente
+  const a=giro?.7:0;
+  [[110,a],[220,0],[330,-a]].forEach(([y,an])=>{rueda(95,y,vi,fase.i,an);rueda(345,y,vd,fase.d,-an)});
+  requestAnimationFrame(dibujar)}
+requestAnimationFrame(dibujar);
+</script></body></html>

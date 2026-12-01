@@ -1,0 +1,6 @@
+flask
+numpy
+opencv-python
+scikit-learn==1.6.1
+joblib
+pyserial
